@@ -1760,14 +1760,13 @@ DAILY_CHECK_HOUR = int(os.environ.get("DAILY_CHECK_HOUR", "0"))
 DAILY_CHECK_TZ_OFFSET = int(os.environ.get("DAILY_CHECK_TZ_OFFSET", "10"))
 
 
-def fetch_orders_for_date(domain: str, token: str, date_str: str, tz_offset_hours: int = 10) -> list:
-    """Fetch all orders created on the given local date (YYYY-MM-DD).
-    Uses local timezone offset to convert to UTC bounds."""
+def fetch_orders_for_range(domain: str, token: str, start_date_str: str, end_date_str: str, tz_offset_hours: int = 10) -> list:
+    """Fetch all orders created in [start_date, end_date] inclusive (YYYY-MM-DD) in local TZ."""
     from datetime import datetime as dt_cls
-    day = dt_cls.strptime(date_str, "%Y-%m-%d")
-    # Local midnight to next local midnight, converted to UTC
-    start_utc = day - timedelta(hours=tz_offset_hours)
-    end_utc = day + timedelta(days=1) - timedelta(hours=tz_offset_hours)
+    start_day = dt_cls.strptime(start_date_str, "%Y-%m-%d")
+    end_day = dt_cls.strptime(end_date_str, "%Y-%m-%d")
+    start_utc = start_day - timedelta(hours=tz_offset_hours)
+    end_utc = end_day + timedelta(days=1) - timedelta(hours=tz_offset_hours)
     created_at_min = start_utc.strftime("%Y-%m-%dT%H:%M:%S-00:00")
     created_at_max = end_utc.strftime("%Y-%m-%dT%H:%M:%S-00:00")
     orders = []
@@ -1782,11 +1781,15 @@ def fetch_orders_for_date(domain: str, token: str, date_str: str, tz_offset_hour
     endpoint = f"https://{domain}/admin/api/{SHOPIFY_API_VERSION}/orders.json"
     headers = {"X-Shopify-Access-Token": token}
     url = endpoint
+    page = 0
     while url:
         resp = requests.get(url, headers=headers, params=params, timeout=30)
         resp.raise_for_status()
         data = resp.json()
         orders.extend(data.get("orders", []))
+        page += 1
+        if page % 5 == 0:
+            log.info(f"Fetched {len(orders)} orders so far (page {page})...")
         params = {}
         link = resp.headers.get("Link", "")
         url = None
@@ -1796,6 +1799,43 @@ def fetch_orders_for_date(domain: str, token: str, date_str: str, tz_offset_hour
                     url = part.split("<")[1].split(">")[0]
                     break
     return orders
+
+
+def fetch_orders_for_date(domain: str, token: str, date_str: str, tz_offset_hours: int = 10) -> list:
+    return fetch_orders_for_range(domain, token, date_str, date_str, tz_offset_hours)
+
+
+def aggregate_sales_detailed(orders: list) -> dict:
+    """Aggregate line items by normalized SKU, separating free ($0) from paid.
+    Returns {normalized_sku: {sku_raw, title, paid_qty, free_qty, total_qty, revenue, order_ids}}."""
+    totals = {}
+    for order in orders:
+        for li in order.get("line_items", []):
+            sku = li.get("sku", "")
+            if not sku:
+                continue
+            qty = li.get("quantity", 0) or 0
+            price = float(li.get("price", 0) or 0)
+            norm = normalize_sku(sku)
+            if norm not in totals:
+                totals[norm] = {
+                    "sku_raw": sku,
+                    "title": li.get("title", ""),
+                    "paid_qty": 0,
+                    "free_qty": 0,
+                    "total_qty": 0,
+                    "revenue": 0.0,
+                    "order_ids": set(),
+                    "product_id": li.get("product_id"),
+                }
+            if price == 0:
+                totals[norm]["free_qty"] += qty
+            else:
+                totals[norm]["paid_qty"] += qty
+                totals[norm]["revenue"] += price * qty
+            totals[norm]["total_qty"] += qty
+            totals[norm]["order_ids"].add(order["id"])
+    return totals
 
 
 def aggregate_sales_by_sku(orders: list) -> dict:
@@ -1820,13 +1860,19 @@ def aggregate_sales_by_sku(orders: list) -> dict:
     return totals
 
 
-def run_sales_report(response_url: str = None, channel_id: str = None, market_filter: str = None, date_str: str = None):
+def run_sales_report(response_url: str = None, channel_id: str = None, market_filter: str = None, date_str: str = None, start_date: str = None, end_date: str = None):
     try:
-        if not date_str:
-            # Default: yesterday in local timezone
+        if start_date and end_date:
+            label_date = f"{start_date} → {end_date}"
+            fetch_start, fetch_end = start_date, end_date
+        elif date_str:
+            label_date = date_str
+            fetch_start, fetch_end = date_str, date_str
+        else:
             local_now = datetime.utcnow() + timedelta(hours=DAILY_CHECK_TZ_OFFSET)
             yesterday = local_now - timedelta(days=1)
-            date_str = yesterday.strftime("%Y-%m-%d")
+            fetch_start = fetch_end = yesterday.strftime("%Y-%m-%d")
+            label_date = fetch_start
         stores = get_stores()
         if not stores:
             msg = "❌ No Shopify stores configured."
@@ -1836,31 +1882,46 @@ def run_sales_report(response_url: str = None, channel_id: str = None, market_fi
         per_store = {}
         combined = {}
         total_orders = 0
+        total_free_orders = set()
         for market, cfg in stores.items():
             if market_filter and market != market_filter.lower():
                 continue
             try:
-                log.info(f"[{market.upper()}] Fetching orders for {date_str}...")
-                orders = fetch_orders_for_date(cfg["domain"], cfg["token"], date_str, DAILY_CHECK_TZ_OFFSET)
+                log.info(f"[{market.upper()}] Fetching orders for {fetch_start}..{fetch_end}...")
+                orders = fetch_orders_for_range(cfg["domain"], cfg["token"], fetch_start, fetch_end, DAILY_CHECK_TZ_OFFSET)
                 log.info(f"[{market.upper()}] Found {len(orders)} orders")
-                totals = aggregate_sales_by_sku(orders)
+                totals = aggregate_sales_detailed(orders)
+                # Count orders that had at least one free pick
+                for order in orders:
+                    for li in order.get("line_items", []):
+                        if float(li.get("price", 0) or 0) == 0 and li.get("sku"):
+                            total_free_orders.add(order["id"])
+                            break
                 per_store[market] = {"orders_count": len(orders), "sku_totals": totals, "currency": cfg["currency"]}
                 total_orders += len(orders)
                 for norm, entry in totals.items():
                     if norm not in combined:
-                        combined[norm] = {"sku_raw": entry["sku_raw"], "qty": 0, "product_title": entry["product_title"], "by_store": {}}
-                    combined[norm]["qty"] += entry["qty"]
-                    combined[norm]["by_store"][market] = entry["qty"]
+                        combined[norm] = {
+                            "sku_raw": entry["sku_raw"],
+                            "title": entry["title"],
+                            "paid_qty": 0,
+                            "free_qty": 0,
+                            "total_qty": 0,
+                            "by_store": {},
+                        }
+                    combined[norm]["paid_qty"] += entry["paid_qty"]
+                    combined[norm]["free_qty"] += entry["free_qty"]
+                    combined[norm]["total_qty"] += entry["total_qty"]
+                    combined[norm]["by_store"][market] = entry["total_qty"]
             except Exception as e:
                 log.error(f"[{market.upper()}] Sales fetch failed: {e}")
                 per_store[market] = {"error": str(e)}
         # Build Slack message
         blocks = [
-            {"type": "header", "text": {"type": "plain_text", "text": f"📊 Sales Report — {date_str}", "emoji": True}},
-            {"type": "context", "elements": [{"type": "mrkdwn", "text": f"*Date:* {date_str} (local TZ +{DAILY_CHECK_TZ_OFFSET}h)  |  *Orders:* {total_orders}  |  *Unique SKUs:* {len(combined)}"}]},
+            {"type": "header", "text": {"type": "plain_text", "text": f"📊 Sales Report — {label_date}", "emoji": True}},
+            {"type": "context", "elements": [{"type": "mrkdwn", "text": f"*Range:* {label_date} (local TZ +{DAILY_CHECK_TZ_OFFSET}h)  |  *Orders:* {total_orders}  |  *With free pick:* {len(total_free_orders)}  |  *Unique SKUs:* {len(combined)}"}]},
             {"type": "divider"},
         ]
-        # Per-store summary
         store_lines = []
         for market, data in per_store.items():
             if "error" in data:
@@ -1870,15 +1931,30 @@ def run_sales_report(response_url: str = None, channel_id: str = None, market_fi
         if store_lines:
             blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": "\n".join(store_lines)}})
             blocks.append({"type": "divider"})
-        # SKU aggregate table (sorted by total qty descending)
-        sorted_skus = sorted(combined.items(), key=lambda x: x[1]["qty"], reverse=True)
+        # Top paid SKUs
+        paid_sorted = sorted([(n, e) for n, e in combined.items() if e["paid_qty"] > 0], key=lambda x: x[1]["paid_qty"], reverse=True)
+        if paid_sorted:
+            lines = [f"*Top SKUs (paid units, top 20):*"]
+            for norm, entry in paid_sorted[:20]:
+                title = entry["title"][:50] if entry["title"] else ""
+                lines.append(f"`{entry['sku_raw']}` — *{entry['paid_qty']}* paid _{title}_")
+            blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": "\n".join(lines)}})
+        # Top free SKUs
+        free_sorted = sorted([(n, e) for n, e in combined.items() if e["free_qty"] > 0], key=lambda x: x[1]["free_qty"], reverse=True)
+        if free_sorted:
+            lines = [f"*Top SKUs (free picks, top 20):*"]
+            for norm, entry in free_sorted[:20]:
+                title = entry["title"][:50] if entry["title"] else ""
+                lines.append(f"`{entry['sku_raw']}` — *{entry['free_qty']}* free _{title}_")
+            blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": "\n".join(lines)}})
+        # Full table
+        sorted_skus = sorted(combined.items(), key=lambda x: x[1]["total_qty"], reverse=True)
         if sorted_skus:
             markets_list = sorted([m for m in per_store.keys() if "error" not in per_store[m]])
-            header_line = f"*SKU sales by store (sorted by total qty):*\n`SKU` — total | " + " | ".join(m.upper() for m in markets_list)
-            lines = [header_line]
+            lines = [f"*All SKUs — total | paid | free | by store ({', '.join(m.upper() for m in markets_list)}):*"]
             for norm, entry in sorted_skus:
                 per_market = " | ".join(str(entry["by_store"].get(m, 0)) for m in markets_list)
-                lines.append(f"`{entry['sku_raw']}` — *{entry['qty']}* | {per_market}")
+                lines.append(f"`{entry['sku_raw']}` — *{entry['total_qty']}* | {entry['paid_qty']}p | {entry['free_qty']}f | {per_market}")
             chunk = []
             chunk_len = 0
             for line in lines:
@@ -1891,12 +1967,12 @@ def run_sales_report(response_url: str = None, channel_id: str = None, market_fi
             if chunk:
                 blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": "\n".join(chunk)}})
         else:
-            blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": "_No sales for this date._"}})
+            blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": "_No sales for this range._"}})
         message = {"blocks": blocks, "response_type": "in_channel"}
         if response_url:
             requests.post(response_url, json=message, timeout=10)
         elif channel_id and SLACK_BOT_TOKEN:
-            slack_api("chat.postMessage", channel=channel_id, blocks=blocks, text=f"Sales Report {date_str}")
+            slack_api("chat.postMessage", channel=channel_id, blocks=blocks, text=f"Sales Report {label_date}")
     except Exception as e:
         log.error(f"Sales report failed: {e}", exc_info=True)
         if response_url:
@@ -1912,19 +1988,40 @@ def slack_sales():
     text = request.form.get("text", "").strip().lower()
     parts = text.split()
     stores = get_stores()
-    market_filter = "us"  # default to US only
+    market_filter = "us"
     date_str = None
+    start_date = None
+    end_date = None
+    days_back = None
     for p in parts:
         if p == "all":
             market_filter = None
         elif p in stores:
             market_filter = p
         elif re.match(r'^\d{4}-\d{2}-\d{2}$', p):
-            date_str = p
-    thread = threading.Thread(target=run_sales_report, args=(response_url, None, market_filter, date_str), daemon=True)
+            if start_date is None:
+                start_date = p
+            else:
+                end_date = p
+        elif re.match(r'^\d+$', p):
+            days_back = int(p)
+    if days_back and not start_date:
+        local_now = datetime.utcnow() + timedelta(hours=DAILY_CHECK_TZ_OFFSET)
+        yesterday = local_now - timedelta(days=1)
+        end_date = yesterday.strftime("%Y-%m-%d")
+        start_date = (yesterday - timedelta(days=days_back - 1)).strftime("%Y-%m-%d")
+    if start_date and not end_date:
+        date_str = start_date
+        start_date = None
+    thread = threading.Thread(target=run_sales_report, args=(response_url, None, market_filter, date_str, start_date, end_date), daemon=True)
     thread.start()
     scope = f"*{market_filter.upper()}*" if market_filter else "*all stores*"
-    label = f" for {date_str}" if date_str else " (yesterday)"
+    if start_date and end_date:
+        label = f" for {start_date}..{end_date}"
+    elif date_str:
+        label = f" for {date_str}"
+    else:
+        label = " (yesterday)"
     return jsonify({"response_type": "ephemeral", "text": f"⏳ Fetching sales{label} for {scope}..."})
 
 
